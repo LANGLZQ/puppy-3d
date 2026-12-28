@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.3.0 小优化 - 2026-12-23（不升版）
+glTF 2.0/GLB 导出导入（详见 RESEARCH.md 本轮段）：
+- 导出 GLB 单文件 + 文本 .gltf（内嵌 buffer）：当前帧快照（修改器求值/父子/路径变换烘焙）、每物体 node/mesh/material、PBR metallic-roughness（颜色 sRGB→线性、alpha BLEND、地面双面、自发光>1 走 KHR_materials_emissive_strength）、平滑/平面法线、按集合导出、隐藏不导出；CLI export 按扩展名、GUI 导出 GLB/集合 GLB 按钮
+- 导入 .glb/.gltf 回场景：节点层级 TRS/matrix 烘焙、镜像翻绕向、外部 .bin/data URI（路径越界与网络 URI 拒绝）、PBR 因子转材质节点；CLI convert 预览 + --out-project 存回工程，GUI 导入入口
+- 诚实范围：静态快照无动画通道/骨骼，程序纹理不烘焙，导入忽略贴图/骨骼/动画；无 Draco/相机灯光导出
+- 测试 65 -> 78（新增 test_gltf.py：容器结构/对齐、accessor 极值/法线/索引、PBR 映射、修改器/集合/路径烘焙、往返导入、层级变换、外部 buffer 安全、坏文件、CLI 端到端）
+
 ## v1.3.0 - 2026-12-23
 实体化+曲线路径+绕向修复（详见 RESEARCH.md v1.3 段）：
 - 实体化修改器（Solidify 简单模式，进修改器栈）：厚度/offset(-1内侧/0居中/1外侧)/边界侧壁 rim/均厚补偿（相邻面≤3 平面时最小二乘解偏移向量，立方体壁厚精确到面距；平滑面夹角补偿封顶 1.5 防极点冒尖）；外壳原绕向、内壳反绕向，平面变闭合板（流形、体积=面积×厚度）；GUI 修改器页签+CLI --type solidify，set 可改 thickness/offset/rim/even_thickness

@@ -2,7 +2,11 @@
 
 轻量三维场景与关键帧动画工具。无广告、无会员、无水印，纯 Python 标准库（Pillow 可选，仅动画合成 GIF）。
 
-**先说实话：这不是 Blender。** 没有骨骼绑定、物理模拟、Cycles 路径追踪。渲染是 CPU 软件光栅化（z-buffer + Lambert/Blinn 光照 + 平面投影阴影），适合摆场景、做简单动画、学三维原理、导出模型。v1.2 学 Blender 的三件套（修改器/材质节点/集合）是基础版，范围在下面明说。
+**先说实话：这不是 Blender。** 没有骨骼绑定、物理模拟、Cycles 路径追踪；GLB 导出是当前帧静态快照（无动画通道）。渲染是 CPU 软件光栅化（z-buffer + Lambert/Blinn 光照 + 平面投影阴影），适合摆场景、做简单动画、学三维原理、导出模型。v1.2 学 Blender 的三件套（修改器/材质节点/集合）是基础版，范围在下面明说。
+
+## 功能（v1.3.0 小优化，glTF/GLB 导出导入，不升版）
+- **GLB 单文件导出（学 Blender/three.js/Tinkercad/Womp）**：glTF 2.0 二进制 .glb + 文本 .gltf，Blender/three.js/Babylon 可直接打开；当前帧快照（修改器求值/父子/路径变换烘焙）、PBR 金属粗糙度材质（颜色 sRGB→线性、透明 BLEND、自发光强度扩展）、按集合导出、隐藏不导出。无动画通道/骨骼，程序纹理不烘焙
+- **GLB/glTF 导入**：节点层级变换烘焙、PBR 因子转回材质节点、外部 .bin 支持（路径越界拒绝）；贴图/骨骼/动画忽略（明说）
 
 ## 功能（v1.3.0，实体化+曲线路径+绕向修复）
 - **实体化修改器（Solidify，简单模式）**：给平面/壳面加真实壁厚成闭合壳体；厚度、offset（-1 壳在内侧/0 居中/+1 在外侧，方向按面法线）、边界侧壁（rim）、均厚补偿（立方体角点壁厚精确，平滑面夹角补偿）；进修改器栈可启停/排序/烘焙。无复杂模式/顶点组/材质偏移，厚度只许正数
@@ -27,7 +31,7 @@
 - 变换：移动 / 旋转（欧拉角）/ 缩放，材质颜色、高光、线框叠加
 - 相机：轨道拖动旋转、滚轮缩放；光照：方向光 + 环境光 + 阴影开关
 - 关键帧动画：时间线播放/拖动、插入关键帧、线性与 smooth 缓动插值
-- 导入导出：OBJ(+MTL)、STL（二进制/ASCII）导入导出；工程 JSON 保存/打开（旧版工程可直接打开）
+- 导入导出：OBJ(+MTL)、STL（二进制/ASCII）、GLB/glTF 导入导出；工程 JSON 保存/打开（旧版工程可直接打开）
 - 渲染：PNG 导出（2 倍超采样抗锯齿）、动画 PNG 帧序列（装 Pillow 时自动合成 GIF）
 - GUI 右侧四页签（物体/修改器/材质节点/集合）+ 深/浅背景切换 + CLI 全套命令
 
@@ -40,6 +44,9 @@ python puppy_3d.py animate frames/ --project demo.json
 python puppy_3d.py export scene.obj --project demo.json          # OBJ+MTL
 python puppy_3d.py export scene.stl --project demo.json --stl-format ascii
 python puppy_3d.py export heroes.obj --project demo.json --collection 主角
+python puppy_3d.py export scene.glb --project demo.json --frame 30   # GLB 单文件（PBR）
+python puppy_3d.py export heroes.glb --project demo.json --collection 主角
+python puppy_3d.py convert scene.glb preview.png --out-project back.json  # GLB 导入预览并存回工程
 python puppy_3d.py modifier add --project demo.json --object 圆锥 --type array --count 5 --offset 0.9,0,0.4
 python puppy_3d.py modifier add --project demo.json --object 立方体 --type mirror --axis x
 python puppy_3d.py modifier add --project demo.json --object 球体 --type subdiv --levels 1
@@ -69,4 +76,4 @@ python puppy_3d.py extrude star.png            # 推拉挤出演示
 - 导入的外部网格若绕向朝内，实体化/雕刻方向随其法线走（不自动修复导入网格绕向）
 - 阴影是平面投影近似，只落在地面上；大模型/高细分软件渲染会慢（求值面数上限 60 万防卡死）
 - v1.4：倒角修改器、图片纹理导入、骨骼/蒙皮基础、粒子、高模雕刻
-- v2.0：GPU 渲染（OpenGL）、glTF 导入导出、安卓版
+- v2.0：GPU 渲染（OpenGL）、glTF 动画通道/相机灯光/Draco、3MF 打印导出、安卓版

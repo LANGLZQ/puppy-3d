@@ -70,3 +70,22 @@
 - 实体化无复杂模式（非流形保流形求解）、无顶点组厚度、无材质偏移、无厚度钳制；厚度只许正数（内外靠 offset）
 - 路径无曲线物体编辑/权重、不能沿路径变形（Curve 修改器式弯曲未做），朝向只算 pitch/yaw+原滚转
 - 仍无布尔/倒角、图片纹理/UV、逐像素节点、透明混合（路线图 v1.4）
+
+## v1.3.0 小优化：glTF 2.0/GLB 导出导入（2026-12-23 晚轮，不升版）
+搜了谁（网络横评/官网/文档 + GitHub，多轮，只学优点自写，不抄代码）：
+- 2026 免费 3D 横评多篇（Mechanical Geek 3D 打印 CAD 对比、Beets3D TOP6、Meshy 14 款、Mixos 浏览器建模）：Blender/FreeCAD/Tinkercad/Fusion/Onshape/OpenSCAD/Spline/Womp 的导出矩阵里，glTF/GLB 已是 Tinkercad/Womp/Spline 的标配交付格式，STL/OBJ 只剩切片与老管线；Spline/Womp 还把 GLB 导出放付费档——我们免费给，不学付费墙/水印
+- Blender→three.js glTF 导出指南（threejsresources/MasterAllArts）：GLB 单文件一请求、无丢贴图；原理化 BSDF 映射到 glTF metallic-roughness（baseColor/metallic/roughness/emissive），导出前 Apply 修改器、Y-up。学：我们的材质节点本就是原理化参数，正好一一映射；修改器求值烘焙、我们本就 Y-up 无需轴转换
+- Khronos glTF 规范生态（GitHub KhronosGroup/glTF、glTF-Validator、glTF-Tutorials）+ GLB 结构资料（Open3D/meshio++ 文档）：12 字节头（magic glTF/版本2/总长）+ JSON chunk（空格补齐）+ BIN chunk（零补齐）、4 字节对齐、buffers→bufferViews→accessors 间接层、POSITION 必须带真实 min/max、校验器查 accessor 越界与对齐。学：按规范自写容器与校验式测试，不引第三方库
+- three.js GLTFExporter/GLTFLoader 与 Babylon.js glTF serializer（GitHub/官方文档、mc-gltf-export、node-three-gltf）：场景图 node/mesh/material 分离、binary:true 打 GLB、导出后用 Loader 回读做冒烟测试、onlyVisible 语义。学：每物体一个 node、隐藏/集合隐藏不导出、导出后自家导入回读验证
+- FreeCAD/OpenSCAD 格式讨论（FreeCAD 论坛 3MF 帖、格式对比文）：3MF 管打印（单位/多材料）、glTF 管实时交付（PBR/场景图），定位不同。学：本轮补 glTF 交付口，3MF 留路线图，不混为一谈
+- Blender 3D Print Toolbox 手册：watertight/非流形/退化面检查。学：导出前几何健康意识（本轮靠绕向已朝外+索引/法线校验测试；完整网格体检留后续）
+
+抽什么 → 落地什么：
+- Blender/three.js/Tinkercad/Womp 的 GLB 单文件交付 → export_glb/export_gltf：glTF 2.0 二进制 GLB + 文本 .gltf（内嵌 base64 buffer），当前帧快照（修改器求值+父子/路径变换烘焙）、按集合导出、隐藏不导出、集合名进 node extras
+- 原理化→PBR 映射 → baseColorFactor（sRGB 转线性，校验器/three.js 按线性读）、metallic/roughnessFactor、alpha<1 时 alphaMode BLEND、地面 doubleSided、自发光强度>1 走 KHR_materials_emissive_strength 扩展；平滑着色共享顶点法线、平面着色拆面法线
+- three.js 回读冒烟 → import_gltf：GLB/.gltf 导入回场景（节点层级 TRS/matrix 烘焙、镜像翻绕向、索引/非索引、三角/条带/扇形、外部 .bin 与 data URI、PBR 因子转回材质节点、线性转回 sRGB）；外部 buffer 路径越界/网络 URI 拒绝，截断/坏文件明确报错；CLI convert 支持 GLB 预览+--out-project 存回工程，GUI 导出 GLB/集合 GLB/导入 GLB 入口
+
+没做什么（诚实）：
+- 导出是当前帧静态快照：无动画通道/骨骼蒙皮/形态键，关键帧与路径只烘焙所选帧姿态
+- 无图片纹理/UV（我们本就没有 UV 图片纹理），程序纹理不烘焙进 GLB；导入忽略贴图/骨骼/动画，只保几何+变换+PBR 因子
+- 无 Draco 压缩（KHR_draco_mesh_compression）、无相机/灯光导出（KHR_lights_punctual 留后续）；3MF/倒角/布尔仍在路线图
