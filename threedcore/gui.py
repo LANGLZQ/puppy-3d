@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, colorchooser, messagebox, simpledialog
 from .core import (PRIMITIVES, TEMPLATES, TEXTURES, PARAM_SPECS, Scene, Object3D,
                    demo_scene, template_scene, render, export_obj, import_obj,
-                   export_stl, import_stl, clone_array, scatter, set_param,
+                   export_stl, import_stl, export_gltf, import_gltf, clone_array, scatter, set_param,
                    dimensions, push_pull, sculpt, noise_displace,
                    MODIFIER_TYPES, MATERIAL_PRESETS, add_modifier, remove_modifier,
                    set_modifier_enabled, move_modifier, apply_modifiers,
@@ -32,10 +32,11 @@ class App:
     def _build(self):
         top = ttk.Frame(self.root); top.pack(fill="x", padx=6, pady=4)
         for text, fn in [("打开工程", self.open_project), ("保存工程", self.save_project),
-                         ("导入 OBJ/STL", self.import_model),
+                         ("导入 OBJ/STL/GLB", self.import_model),
                          ("导出 OBJ+MTL", lambda: self.export("obj")),
                          ("导出 STL·二进制", lambda: self.export("stl", binary=True)),
                          ("导出 STL·ASCII", lambda: self.export("stl", binary=False)),
+                         ("导出 GLB", lambda: self.export("glb")),
                          ("渲染 PNG", self.render_png),
                          ("导出动画帧", self.export_anim), ("深/浅色", self.toggle_theme)]:
             ttk.Button(top, text=text, command=fn).pack(side="left", padx=2)
@@ -231,6 +232,8 @@ class App:
                    command=lambda: self.export_collection("obj")).pack(fill="x", pady=1)
         ttk.Button(tab, text="只导出此集合 STL",
                    command=lambda: self.export_collection("stl")).pack(fill="x", pady=1)
+        ttk.Button(tab, text="只导出此集合 GLB",
+                   command=lambda: self.export_collection("glb")).pack(fill="x", pady=1)
 
     # ---- 场景操作 ----
     def selected(self):
@@ -521,7 +524,9 @@ class App:
         path = filedialog.asksaveasfilename(defaultextension="."+fmt)
         if path:
             try:
-                if fmt == "stl":
+                if fmt == "glb":
+                    export_gltf(self.scene, path, self.frame, collection=c["id"])
+                elif fmt == "stl":
                     export_stl(self.scene, path, self.frame, collection=c["id"])
                 else:
                     export_obj(self.scene, path, self.frame, collection=c["id"])
@@ -573,16 +578,30 @@ class App:
         if path:
             self.scene.save(path); self.status.config(text="工程已保存: " + path)
     def import_model(self):
-        path = filedialog.askopenfilename(filetypes=[("模型", "*.obj *.stl")])
+        path = filedialog.askopenfilename(filetypes=[("模型", "*.obj *.stl *.glb *.gltf")])
         if path:
-            obj = import_stl(path) if path.lower().endswith(".stl") else import_obj(path)
+            try:
+                if path.lower().endswith((".glb", ".gltf")):
+                    imported = import_gltf(path)
+                    for obj in imported.objects:
+                        self.scene.add(obj)
+                    self.refresh_list(); self.redraw()
+                    self.status.config(text="已导入 glTF %d 个物体：%s" % (
+                        len(imported.objects),
+                        "、".join(o.name for o in imported.objects)))
+                    return
+                obj = import_stl(path) if path.lower().endswith(".stl") else import_obj(path)
+            except (ValueError, OSError) as e:
+                messagebox.showwarning("小狗三维", str(e)); return
             self.scene.add(obj); self.refresh_list(); self.redraw()
             self.status.config(text="已导入 %s，材质：%s" % (obj.name, material_summary(obj)))
     def export(self, fmt, binary=True):
         path = filedialog.asksaveasfilename(defaultextension="."+fmt)
         if path:
             try:
-                if fmt == "stl":
+                if fmt == "glb":
+                    export_gltf(self.scene, path, self.frame)
+                elif fmt == "stl":
                     export_stl(self.scene, path, self.frame, binary=binary)
                 else:
                     export_obj(self.scene, path, self.frame)
@@ -590,6 +609,7 @@ class App:
                 messagebox.showwarning("小狗三维", str(e)); return
             self.status.config(text="已导出: " + path +
                                ("（含 .mtl 材质）" if fmt == "obj" else
+                                "（glTF 2.0 PBR 单文件）" if fmt == "glb" else
                                 "（%s）" % ("二进制" if binary else "ASCII")))
     def render_png(self):
         path = filedialog.asksaveasfilename(defaultextension=".png")

@@ -1,7 +1,7 @@
 import argparse, os, sys
 from .core import (VERSION, PRIMITIVES, TEMPLATES, PARAM_SPECS, Scene, Object3D,
                    demo_scene, template_scene, render, render_animation, export_obj,
-                   import_obj, export_stl, import_stl, clone_array, scatter,
+                   import_obj, export_stl, import_stl, export_gltf, import_gltf, clone_array, scatter,
                    set_param, dimensions, push_pull, extrude_profile, sculpt,
                    MODIFIER_TYPES, MATERIAL_PRESETS, add_modifier, remove_modifier,
                    set_modifier_enabled, move_modifier, set_modifier_param,
@@ -40,15 +40,16 @@ def main(argv=None):
     a.add_argument("--width", type=int, default=640); a.add_argument("--height", type=int, default=480)
     a.add_argument("--step", type=int, default=1)
     i = sub.add_parser("info"); i.add_argument("--project")
-    e = sub.add_parser("export", help="导出 OBJ(+MTL 材质) 或 STL；可只导出某集合")
+    e = sub.add_parser("export", help="导出 OBJ(+MTL)/STL/GLB/glTF（按扩展名）；可只导出某集合")
     e.add_argument("out"); e.add_argument("--project")
     e.add_argument("--frame", type=int, default=1)
     e.add_argument("--collection", help="只导出这个集合")
     e.add_argument("--stl-format", choices=["binary", "ascii"], default="binary",
                    help="STL 格式：binary 二进制(默认,小) / ascii 文本(可读)")
     e.add_argument("--no-mtl", action="store_true", help="OBJ 不写配套 .mtl 材质文件")
-    c = sub.add_parser("convert", help="OBJ/STL 导入并渲染预览图")
+    c = sub.add_parser("convert", help="OBJ/STL/GLB/glTF 导入并渲染预览图")
     c.add_argument("model"); c.add_argument("out_png")
+    c.add_argument("--out-project", help="同时把导入结果存成小狗三维工程 JSON")
     t = sub.add_parser("template", help="新手模板场景 house/robot/tree/rocket/car")
     t.add_argument("name"); t.add_argument("out", nargs="?", default="template.json")
     cl = sub.add_parser("clone", help="克隆阵列 linear/grid/radial")
@@ -185,7 +186,12 @@ def main(argv=None):
             print("光源 %d 盏" % (len(scene.lights) or 1))
         elif cmd == "export":
             scene = _load(args.project)
-            if args.out.lower().endswith(".stl"):
+            if args.out.lower().endswith((".glb", ".gltf")):
+                export_gltf(scene, args.out, args.frame, collection=args.collection)
+                print("已导出 %s（glTF 2.0 PBR，当前帧快照）: %s" % (
+                    "GLB 单文件" if args.out.lower().endswith(".glb") else "glTF 文本",
+                    args.out))
+            elif args.out.lower().endswith(".stl"):
                 export_stl(scene, args.out, args.frame,
                            binary=(args.stl_format == "binary"),
                            collection=args.collection)
@@ -196,14 +202,26 @@ def main(argv=None):
                 print("已导出 OBJ: %s%s" % (args.out,
                       "" if args.no_mtl else "（含 .mtl 材质）"))
         elif cmd == "convert":
-            obj = import_stl(args.model) if args.model.lower().endswith(".stl") else import_obj(args.model)
-            scene = Scene()
-            scene.add(Object3D("地面", "plane", position=(0,0,0), color="#3a414d", specular=0.05))
-            scene.add(obj)
-            render(scene, 960, 720, 1, 2).save_png(args.out_png)
-            print("模型 %s：%d 顶点 %d 面，预览 %s，材质:%s" % (
-                obj.name, len(obj.mesh.vertices), len(obj.mesh.faces), args.out_png,
-                material_summary(obj)))
+            if args.model.lower().endswith((".glb", ".gltf")):
+                scene = import_gltf(args.model)   # 多物体场景原样导入，不再叠地面
+                render(scene, 960, 720, 1, 2).save_png(args.out_png)
+                print("glTF 场景 %d 个物体：%s，预览 %s" % (
+                    len(scene.objects),
+                    "、".join("%s(%d面,%s)" % (o.name, len(o.mesh.faces),
+                              material_summary(o)) for o in scene.objects),
+                    args.out_png))
+            else:
+                obj = import_stl(args.model) if args.model.lower().endswith(".stl") else import_obj(args.model)
+                scene = Scene()
+                scene.add(Object3D("地面", "plane", position=(0,0,0), color="#3a414d", specular=0.05))
+                scene.add(obj)
+                render(scene, 960, 720, 1, 2).save_png(args.out_png)
+                print("模型 %s：%d 顶点 %d 面，预览 %s，材质:%s" % (
+                    obj.name, len(obj.mesh.vertices), len(obj.mesh.faces), args.out_png,
+                    material_summary(obj)))
+            if args.out_project:
+                scene.save(args.out_project)
+                print("导入结果已存工程:", args.out_project)
         elif cmd == "templates":
             for k, v in TEMPLATES.items(): print(k, v)
         elif cmd == "template":

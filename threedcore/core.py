@@ -8,7 +8,7 @@ v1.3：实体化（Solidify）修改器、Catmull-Rom 曲线路径动画，
 不是 Blender 的 Cycles/EEVEE，也没有骨骼/物理/完整节点渲染器——
 诚实定位：轻量三维场景与动画工具。
 """
-import copy, json, math, os, random, re, struct, zlib
+import base64, copy, json, math, os, random, re, struct, urllib.parse, zlib
 
 VERSION = "1.3.0"
 
@@ -878,6 +878,381 @@ def import_stl(path):
     if not faces:
         raise ValueError("STL 里没有三角形")
     return Object3D("导入模型", "mesh", position=(0,0,0), mesh=Mesh(verts, faces), color="#b8c4d4")
+
+# ---------- glTF 2.0 / GLB（学 Blender/three.js/Tinkercad/Womp 的单文件交付）----------
+# 导出：当前帧静态快照（修改器求值+父子/路径变换烘焙进顶点），每物体一个
+# node/mesh/material，PBR metallic-roughness（颜色 sRGB->线性），法线随
+# 平滑/平面着色写。诚实范围：不写动画通道/骨骼/图片纹理（我们也没有 UV
+# 图片纹理），程序纹理不烘焙；导入读几何+节点变换+PBR 因子，贴图忽略。
+
+def _srgb_to_linear(c):
+    c = max(0.0, min(1.0, float(c)))
+    return c/12.92 if c <= 0.04045 else ((c+0.055)/1.055)**2.4
+
+def _linear_to_srgb(c):
+    c = max(0.0, min(1.0, float(c)))
+    return c*12.92 if c <= 0.0031308 else 1.055*c**(1/2.4)-0.055
+
+def _hex_to_linear_rgb(h):
+    return [_srgb_to_linear(c/255.0) for c in hex_to_rgb(h)]
+
+def _f32(x):
+    return struct.unpack("<f", struct.pack("<f", float(x)))[0]
+
+def _build_gltf(scene, frame=1, collection=None):
+    """组装 glTF dict + 二进制 buffer（GLB 与文本 .gltf 共用）。"""
+    objs = _export_objects(scene, collection)
+    if not objs:
+        raise ValueError("没有可导出的物体（都隐藏了，或集合为空）")
+    bin_data = bytearray()
+    buffer_views, accessors, meshes, materials, nodes = [], [], [], [], []
+    extensions_used = []
+
+    def add_accessor(raw, comp_type, acc_type, count, target, minmax=None):
+        while len(bin_data) % 4:
+            bin_data.append(0)
+        offset = len(bin_data)
+        bin_data.extend(raw)
+        buffer_views.append({"buffer": 0, "byteOffset": offset,
+                             "byteLength": len(raw), "target": target})
+        acc = {"bufferView": len(buffer_views)-1, "componentType": comp_type,
+               "count": count, "type": acc_type}
+        if minmax is not None:
+            acc["min"], acc["max"] = minmax
+        accessors.append(acc)
+        return len(accessors)-1
+
+    for obj in objs:
+        world = scene_world_vertices(scene, obj, frame)
+        faces = [tuple(f) for f in obj.evaluated_mesh().faces
+                 if all(0 <= i < len(world) for i in f)]
+        if not world or not faces:
+            continue
+        if obj.smooth:
+            verts = world
+            normals = vertex_normals(Mesh(world, faces))
+            indices = [i for f in faces for i in f]
+        else:  # 平面着色：每面拆顶点，法线=面法线（three.js/Blender 同理）
+            verts, normals, indices = [], [], []
+            for f in faces:
+                tri = [world[i] for i in f]
+                n = vnorm(vcross(vsub(tri[1], tri[0]), vsub(tri[2], tri[0])))
+                base = len(verts)
+                verts.extend(tri); normals.extend([n]*3)
+                indices.extend([base, base+1, base+2])
+        pos_raw = b"".join(struct.pack("<3f", *v) for v in verts)
+        fverts = [tuple(_f32(c) for c in v) for v in verts]
+        pos_acc = add_accessor(
+            pos_raw, 5126, "VEC3", len(verts), 34962,
+            minmax=([min(v[i] for v in fverts) for i in range(3)],
+                    [max(v[i] for v in fverts) for i in range(3)]))
+        nrm_acc = add_accessor(
+            b"".join(struct.pack("<3f", *n) for n in normals),
+            5126, "VEC3", len(normals), 34962)
+        idx_acc = add_accessor(struct.pack("<%dI" % len(indices), *indices),
+                               5125, "SCALAR", len(indices), 34963)
+        m = effective_material(obj)
+        pbr = {"baseColorFactor": _hex_to_linear_rgb(m["base_color"]) + [m["alpha"]],
+               "metallicFactor": m["metallic"], "roughnessFactor": m["roughness"]}
+        mat = {"name": _material_name(obj), "pbrMetallicRoughness": pbr}
+        if m["alpha"] < 1.0:
+            mat["alphaMode"] = "BLEND"
+        if obj.kind == "plane":
+            mat["doubleSided"] = True   # 地面/平面从背面也要看得见
+        if m["emission_strength"] > 0:
+            emis = _hex_to_linear_rgb(m["emission_color"])
+            if m["emission_strength"] > 1.0:
+                mat["emissiveFactor"] = emis
+                mat["extensions"] = {"KHR_materials_emissive_strength":
+                                     {"emissiveStrength": m["emission_strength"]}}
+                if "KHR_materials_emissive_strength" not in extensions_used:
+                    extensions_used.append("KHR_materials_emissive_strength")
+            else:
+                mat["emissiveFactor"] = [c*m["emission_strength"] for c in emis]
+        materials.append(mat)
+        meshes.append({"name": obj.name, "primitives": [{
+            "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc},
+            "indices": idx_acc, "material": len(materials)-1, "mode": 4}]})
+        node = {"name": obj.name, "mesh": len(meshes)-1}
+        coll_name = scene.collection_name_of(obj)
+        if coll_name:
+            node["extras"] = {"puppy_collection": coll_name}
+        nodes.append(node)
+    if not nodes:
+        raise ValueError("没有可导出的几何（物体网格为空）")
+    gltf = {"asset": {"version": "2.0", "generator": "puppy-3d " + VERSION},
+            "scene": 0,
+            "scenes": [{"name": "puppy-3d", "nodes": list(range(len(nodes)))}],
+            "nodes": nodes, "meshes": meshes, "materials": materials,
+            "accessors": accessors, "bufferViews": buffer_views,
+            "buffers": [{"byteLength": len(bin_data)}]}
+    if extensions_used:
+        gltf["extensionsUsed"] = extensions_used
+    return gltf, bytes(bin_data)
+
+def export_glb(scene, path, frame=1, collection=None):
+    """导出 GLB（glTF 2.0 二进制单文件，Blender/three.js/Babylon 可直接打开）。"""
+    gltf, bin_data = _build_gltf(scene, frame, collection)
+    json_raw = json.dumps(gltf, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+    json_raw += b" " * (-len(json_raw) % 4)          # JSON chunk 空格补齐
+    bin_padded = bin_data + b"\x00" * (-len(bin_data) % 4)
+    total = 12 + 8 + len(json_raw) + 8 + len(bin_padded)
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<III", 0x46546C67, 2, total))
+        fh.write(struct.pack("<II", len(json_raw), 0x4E4F534A))   # JSON
+        fh.write(json_raw)
+        fh.write(struct.pack("<II", len(bin_padded), 0x004E4942))  # BIN\0
+        fh.write(bin_padded)
+    return path
+
+def export_gltf(scene, path, frame=1, collection=None):
+    """按扩展名导出：.glb 二进制单文件 / .gltf 文本 JSON（buffer 内嵌 base64）。"""
+    if str(path).lower().endswith(".glb"):
+        return export_glb(scene, path, frame, collection)
+    gltf, bin_data = _build_gltf(scene, frame, collection)
+    gltf["buffers"][0]["uri"] = ("data:application/octet-stream;base64,"
+                                 + base64.b64encode(bin_data).decode("ascii"))
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(gltf, fh, ensure_ascii=False, indent=1)
+    return path
+
+# ---- glTF 导入 ----
+_GLTF_COMP = {5120: ("b", 1), 5121: ("B", 1), 5122: ("h", 2),
+              5123: ("H", 2), 5125: ("I", 4), 5126: ("f", 4)}
+_GLTF_NCOMP = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4,
+               "MAT2": 4, "MAT3": 9, "MAT4": 16}
+
+def _gltf_buffers(gltf, path, glb_bin):
+    buffers = []
+    base_dir = os.path.dirname(os.path.abspath(path))
+    for i, buf in enumerate(gltf.get("buffers", [])):
+        uri = buf.get("uri")
+        if uri is None:
+            if glb_bin is None:
+                raise ValueError("glTF buffer %d 没有 uri 且不是 GLB 内嵌" % i)
+            buffers.append(glb_bin)
+        elif uri.startswith("data:"):
+            head, _, payload = uri.partition(",")
+            if ";base64" not in head:
+                raise ValueError("glTF data URI 只支持 base64")
+            try:
+                buffers.append(base64.b64decode(payload, validate=True))
+            except Exception:
+                raise ValueError("glTF 内嵌 buffer base64 损坏")
+        else:
+            if "://" in uri:
+                raise ValueError("不从网络下载 glTF 外部 buffer：%s" % uri)
+            rel = urllib.parse.unquote(uri)
+            full = os.path.normpath(os.path.join(base_dir, rel))
+            if os.path.commonpath([full, base_dir]) != base_dir:
+                raise ValueError("glTF 外部 buffer 路径越界：%s" % uri)
+            with open(full, "rb") as fh:
+                buffers.append(fh.read())
+        want = buf.get("byteLength")
+        if want is not None and len(buffers[-1]) < int(want):
+            raise ValueError("glTF buffer %d 被截断（声明 %s 字节，实际 %d）"
+                             % (i, want, len(buffers[-1])))
+    return buffers
+
+def _gltf_accessor(gltf, buffers, index):
+    """读 accessor -> list[tuple]（SCALAR 为单元素 tuple），越界明确报错。"""
+    try:
+        acc = gltf["accessors"][index]
+    except (KeyError, IndexError, TypeError):
+        raise ValueError("glTF accessor %s 不存在" % index)
+    if acc.get("sparse"):
+        raise ValueError("暂不支持 glTF sparse accessor")
+    comp = _GLTF_COMP.get(acc.get("componentType"))
+    ncomp = _GLTF_NCOMP.get(acc.get("type"))
+    if comp is None or ncomp is None:
+        raise ValueError("glTF accessor 类型不支持：%s/%s"
+                         % (acc.get("componentType"), acc.get("type")))
+    fmt, size = comp
+    count = int(acc.get("count", 0))
+    if count < 0 or count > 20_000_000:
+        raise ValueError("glTF accessor 数量异常：%d" % count)
+    if "bufferView" not in acc:
+        return [tuple([0]*ncomp) for _ in range(count)]
+    try:
+        view = gltf["bufferViews"][acc["bufferView"]]
+        data = buffers[view.get("buffer", 0)]
+    except (KeyError, IndexError, TypeError):
+        raise ValueError("glTF bufferView 引用无效")
+    stride = int(view.get("byteStride") or size*ncomp)
+    start = int(view.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+    if stride < size*ncomp or start < 0:
+        raise ValueError("glTF accessor 步长/偏移异常")
+    if count and start + stride*(count-1) + size*ncomp > len(data):
+        raise ValueError("glTF accessor 数据越界（文件可能被截断）")
+    normalized = bool(acc.get("normalized")) and fmt in "bBhH"
+    out = []
+    for k in range(count):
+        vals = struct.unpack_from("<%d%s" % (ncomp, fmt), data, start+k*stride)
+        if normalized:
+            denom = {"b": 127, "B": 255, "h": 32767, "H": 65535}[fmt]
+            vals = tuple(max(-1.0, v/denom) for v in vals)
+        out.append(tuple(vals))
+    return out
+
+def _mat_mul(a, b):
+    return [sum(a[r*4+k]*b[k*4+c] for k in range(4))
+            for r in range(4) for c in range(4)]
+
+def _mat_point(m, p):
+    x, y, z = p
+    w = m[12]*x + m[13]*y + m[14]*z + m[15]
+    w = w if abs(w) > 1e-12 else 1.0
+    return ((m[0]*x+m[1]*y+m[2]*z+m[3])/w,
+            (m[4]*x+m[5]*y+m[6]*z+m[7])/w,
+            (m[8]*x+m[9]*y+m[10]*z+m[11])/w)
+
+def _node_matrix(node):
+    if "matrix" in node:
+        cm = [float(x) for x in node["matrix"]]
+        if len(cm) != 16:
+            raise ValueError("glTF node matrix 要 16 个数")
+        return [cm[c*4+r] for r in range(4) for c in range(4)]  # 列主序->行主序
+    t = [float(x) for x in node.get("translation", [0, 0, 0])]
+    s = [float(x) for x in node.get("scale", [1, 1, 1])]
+    x, y, z, w = [float(v) for v in node.get("rotation", [0, 0, 0, 1])]
+    rot = [1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w), 0,
+           2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w), 0,
+           2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y), 0,
+           0, 0, 0, 1]
+    scl = [s[0], 0, 0, 0, 0, s[1], 0, 0, 0, 0, s[2], 0, 0, 0, 0, 1]
+    trn = [1, 0, 0, t[0], 0, 1, 0, t[1], 0, 0, 1, t[2], 0, 0, 0, 1]
+    return _mat_mul(trn, _mat_mul(rot, scl))
+
+def import_gltf(path):
+    """导入 .glb/.gltf -> Scene：节点层级变换烘焙、PBR 因子转材质节点。
+
+    读三角形/条带/扇形 primitive 与索引/非索引几何；图片贴图、骨骼蒙皮、
+    动画通道忽略（诚实标注，几何与材质因子不丢）。"""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    glb_bin = None
+    if data[:4] == b"glTF":
+        if len(data) < 20:
+            raise ValueError("GLB 文件被截断")
+        magic, version, total = struct.unpack_from("<III", data, 0)
+        if version != 2:
+            raise ValueError("只支持 glTF 2.0 GLB（文件版本 %d）" % version)
+        if total > len(data):
+            raise ValueError("GLB 文件被截断（声明 %d 字节，实际 %d）"
+                             % (total, len(data)))
+        off, gltf = 12, None
+        while off + 8 <= total:
+            clen, ctype = struct.unpack_from("<II", data, off)
+            off += 8
+            if off + clen > total:
+                raise ValueError("GLB chunk 被截断")
+            chunk = data[off:off+clen]
+            if ctype == 0x4E4F534A:
+                gltf = json.loads(chunk.decode("utf-8"))
+            elif ctype == 0x004E4942:
+                glb_bin = chunk
+            off += clen
+        if gltf is None:
+            raise ValueError("GLB 里没有 JSON chunk")
+    else:
+        try:
+            gltf = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("不是有效的 GLB/glTF 文件")
+    if str(gltf.get("asset", {}).get("version", "")) not in ("2.0", "2"):
+        raise ValueError("只支持 glTF 2.0")
+    buffers = _gltf_buffers(gltf, path, glb_bin)
+    scene = Scene()
+    nodes = gltf.get("nodes", [])
+    scenes = gltf.get("scenes", [])
+    roots = (scenes[gltf.get("scene", 0)].get("nodes", [])
+             if scenes else list(range(len(nodes))))
+    identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+
+    def material_of(prim):
+        mats = gltf.get("materials", [])
+        if "material" not in prim or not (0 <= prim["material"] < len(mats)):
+            return "#b8c4d4", None
+        mat = mats[prim["material"]]
+        pbr = mat.get("pbrMetallicRoughness", {})
+        factor = pbr.get("baseColorFactor", [1, 1, 1, 1])
+        base = rgb_to_hex(tuple(_linear_to_srgb(c)*255 for c in factor[:3]))
+        emis = mat.get("emissiveFactor", [0, 0, 0])
+        strength = float(mat.get("extensions", {})
+                         .get("KHR_materials_emissive_strength", {})
+                         .get("emissiveStrength", 1.0))
+        emis_hex = rgb_to_hex(tuple(_linear_to_srgb(c)*255 for c in emis[:3]))
+        has_emis = any(c > 0 for c in emis[:3])
+        nodes_graph = default_material_nodes(
+            base_color=base,
+            roughness=_clamp01(pbr.get("roughnessFactor", 1.0)),
+            metallic=_clamp01(pbr.get("metallicFactor", 1.0)),
+            alpha=_clamp01(factor[3]) if len(factor) > 3 else 1.0,
+            emission_color=emis_hex if has_emis else "#000000",
+            emission_strength=strength if has_emis else 0.0)
+        return base, nodes_graph
+
+    def walk(node_idx, parent_mat, depth):
+        if depth > 64 or not (0 <= node_idx < len(nodes)):
+            raise ValueError("glTF 节点引用无效或层级太深")
+        node = nodes[node_idx]
+        mat = _mat_mul(parent_mat, _node_matrix(node))
+        det = (mat[0]*(mat[5]*mat[10]-mat[6]*mat[9])
+               - mat[1]*(mat[4]*mat[10]-mat[6]*mat[8])
+               + mat[2]*(mat[4]*mat[9]-mat[5]*mat[8]))
+        if "mesh" in node:
+            meshes = gltf.get("meshes", [])
+            if not (0 <= node["mesh"] < len(meshes)):
+                raise ValueError("glTF mesh 引用无效")
+            mesh_def = meshes[node["mesh"]]
+            prims = mesh_def.get("primitives", [])
+            for pi, prim in enumerate(prims):
+                mode = prim.get("mode", 4)
+                if mode not in (4, 5, 6):
+                    continue   # 点/线 primitive 跳过
+                attrs = prim.get("attributes", {})
+                if "POSITION" not in attrs:
+                    continue
+                positions = _gltf_accessor(gltf, buffers, attrs["POSITION"])
+                verts = [_mat_point(mat, p[:3]) for p in positions]
+                if "indices" in prim:
+                    idx = [int(v[0]) for v in
+                           _gltf_accessor(gltf, buffers, prim["indices"])]
+                else:
+                    idx = list(range(len(verts)))
+                if idx and (min(idx) < 0 or max(idx) >= len(verts)):
+                    raise ValueError("glTF 索引越界")
+                faces = []
+                if mode == 4:
+                    faces = [(idx[k], idx[k+1], idx[k+2])
+                             for k in range(0, len(idx)-2, 3)]
+                elif mode == 5:
+                    for k in range(len(idx)-2):
+                        faces.append((idx[k], idx[k+1], idx[k+2]) if k % 2 == 0
+                                     else (idx[k+1], idx[k], idx[k+2]))
+                else:
+                    faces = [(idx[0], idx[k], idx[k+1])
+                             for k in range(1, len(idx)-1)]
+                if det < 0:   # 镜像变换翻绕向，保持朝外
+                    faces = [(a, c, b) for a, b, c in faces]
+                if not verts or not faces:
+                    continue
+                base_name = node.get("name") or mesh_def.get("name") or "导入模型"
+                name = base_name if len(prims) == 1 else "%s_%d" % (base_name, pi+1)
+                color, graph = material_of(prim)
+                obj = Object3D(name, "mesh", position=(0, 0, 0),
+                               mesh=Mesh(verts, faces), color=color)
+                obj.material_nodes = graph
+                scene.add(obj)
+        for child in node.get("children", []):
+            walk(child, mat, depth+1)
+
+    for root in roots:
+        walk(root, identity, 0)
+    if not scene.objects:
+        raise ValueError("glTF 里没有可用的三角形网格")
+    return scene
 
 # ---------- v1.1：抽各家优点 ----------
 # Blender 一站式+关键帧曲线 / Maya 角色动画(父子层级+缓动曲线) / C4D MoGraph 克隆
